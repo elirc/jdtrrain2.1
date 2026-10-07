@@ -26,7 +26,22 @@ const overrides = new Map([
 
 `configurePrisma` gives both root and transaction clients `issue`, `issueActivity`, `notification`, `workspaceMember`, `sprint`, `board`, and `boardColumn` methods. It records transaction count, issue updates, activities, notifications, and reads. The real route modules are loaded as `issueRoute`, `moveRoute`, and `planRoute`; calls use `issueRoute.namespace.PATCH(request(body))` and the corresponding `POST` exports.
 
-The initial seven tests prove: malformed JSON and null/array/primitive or field-shape rejection before writes; PATCH omission and same-value no-op with zero activity; explicit null clearing; valid title plus assignee update with two activities and one notification inside the transaction; late invalid relation with no writes; safe 500 sanitization after a simulated persistence failure; missing issue and foreign column 404s; mixed sprint IDs 404 before activity; and API status trust where 422 is preserved while 302 becomes sanitized 500. The helper tests additionally prove null clearing, zero acceptance, negative rejection, unsafe values, clamping, and direct rejection of null, boolean, array, and blank position inputs.
+The ten route/API tests (`grep -n "^test(" tests/issue-routes.test.mjs`) are:
+
+| Line | Case | Proves |
+|---|---|---|
+| 117 | rejects malformed JSON and nonsensical field shapes | eight bad bodies → 400, `calls.transaction === 0` |
+| 137 | preserves omission, no-op, null clearing, transactional activity | same-title no-op opens no transaction; three-field null clear writes three activities, no notification; title+assignee writes two activities and one notification |
+| 161 | late invalid relation; sanitized persistence error | `assigneeId: ""` → 400 before the transaction; a throwing `tx.issue.update` → 500 `Request failed`, no activity, no publish |
+| 176 | move / plan 404 for missing or foreign records | missing issue, foreign column, mixed `issueIds` |
+| 195 | API handler status trust | thrown 422 kept, thrown 302 → 500 |
+| 208 | missing/foreign PATCH relations; unchanged date | four 404/400 cases with zero writes; `+01:00` offset equal to stored UTC instant is a no-op |
+| 232 | move clamps and writes target order | `toPosition: 999` with two siblings → positions 0,1,2 |
+| 270 | plan updates changed rows only | one of two issues already in the sprint → `changed: 1` |
+| 295 | plan rejects a same-sized foreign population | two ids, two rows, one foreign → 404, zero writes |
+| 314 | move rejects invalid `toPosition` | `-1`, `1.5`, `"  "`, `true`, `[]` → 400 `Invalid position`; omitted → front |
+
+The three helper tests prove null clearing, zero acceptance, negative and unsafe rejection, clamping, and rejection of every value JavaScript would silently coerce to a position.
 
 The complete route fixture includes assertions such as:
 
@@ -47,13 +62,13 @@ This is mocked Prisma evidence: it verifies call order and arguments but cannot 
 
 ## What final review added
 
-The final suite contains eleven tests, including a positive move that places an issue after two siblings, a successful bulk plan that updates only the one changed row, a same-sized foreign batch that rejects before writes, and missing/foreign PATCH relation checks. A no-op due date uses equivalent UTC and offset strings; the VM receives the host Date constructor so a host-built fixture date has the same instanceof semantics as a production Date. These positive controls make an implementation that rejects every request fail the suite.
+The suite (thirteen tests today; the archived 2026-09-12 run recorded eleven: two helper, nine route) includes a positive move that places an issue after two siblings, a successful bulk plan that updates only the one changed row, a same-sized foreign batch that rejects before writes, and missing/foreign PATCH relation checks. A no-op due date uses equivalent UTC and offset strings; the VM receives the host Date constructor so a host-built fixture date has the same instanceof semantics as a production Date. These positive controls make an implementation that rejects every request fail the suite.
 
 The transaction callback is a mock seam. Capturing an activity on the transaction client proves the handler uses that client; it cannot prove SQLite rolls it back. The move activity still runs after its transaction. A SQL-backed follow-up should inject a failure after the first successful write and inspect the same tables from a separate connection, using a disposable database. Never interpret the current mutable fixture as a database isolation test.
 
 ## Start in easy mode
 
-The VM harness above is the interesting test file and the wrong place to start. Before you write anything that loads a route through `vm.SourceTextModule`, open [`tests/issue-input.test.mjs`](../tests/issue-input.test.mjs). It has six lines of preamble:
+The VM harness above is the interesting test file and the wrong place to start. Before you write anything that loads a route through `vm.SourceTextModule`, open [`tests/issue-input.test.mjs`](../tests/issue-input.test.mjs). Its whole preamble is three import lines:
 
 ```js
 import assert from "node:assert/strict";

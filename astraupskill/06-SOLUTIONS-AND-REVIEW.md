@@ -10,359 +10,57 @@ Exercise 3: `activityData` contains plain values, so validation can finish witho
 
 Exercise 4: a route-level test must invoke the exported PATCH with a real Request and inspect the mocked `$transaction` counter. A helper-only test can prove `{}` is rejected by a parser but cannot prove the route stopped before its database update. The route test already includes malformed JSON, null and array bodies, invalid description, relation shapes, and negative points.
 
-Exercise 5: the valid patch creates activity for title and assignee and exactly one assignment notification when `u2` differs from the actor. A simulated update exception prevents later activity, notification, and publish in the harness. Move maps missing issue and foreign column to 404. Planner validates all IDs before looping, so one foreign or missing ID rejects the whole batch. Position 99 clamps; null, true, arrays, and blank strings throw `Invalid position`.
+Exercise 5 (chapter 5's exercises) is answered in its own section below.
 
-Exercise 6: `description: null`, `assigneeId: null`, and `sprintId: null` clear existing values and create activity only when the old value differs. Omission means no update. Sending a current title or relation is a no-op with no activity. Numeric zero is retained as a real value because comparisons use nullish semantics, not truthiness.
+Exercise 6 (prompt repeated at the end of this list): converting an omitted `assigneeId` into `null` turns every unrelated PATCH into an unassignment. A title-only edit would clear the assignee, write an `assigneeId` activity row the user never asked for, and open a transaction for a request that should have been a no-op. In the shipped suite it is caught twice (verified by injecting the conversion before the loop at `route.js:183`): case 137 fails at `assert.equal(calls.transaction, 0)` for the same-title no-op, and case 208 fails at the same kind of assertion for the unchanged-date request. Omission and `null` must stay distinct because PATCH is partial by contract: absent means "I did not touch this field", `null` means "I cleared it". `Object.prototype.hasOwnProperty.call(ctx.body, field)` at `route.js:184` is the line that keeps them apart.
 
-Exercise 7's trace table starts with parsing (JSON read, no writes), authorization (actor/project reads, no writes), candidate validation (issue and relation reads, no writes), commit (issue/activity/notification writes), and response (broadcast then 200 JSON). An array assignee stops at candidate validation with 400 and no transaction. A null clear reaches the transaction and writes an activity for a changed assignment, without an assignment notification. A same-value patch stops before the transaction and returns the existing record with 200. The 422-versus-302 wrapper example belongs to Exercise 5D, not the request-flow trace.
+Exercise 7's trace table starts with parsing (JSON read, no writes), authorization (actor/project reads, no writes), candidate validation (issue and relation reads, no writes), commit (issue/activity/notification writes), and response (broadcast then 200 JSON). An array assignee stops at candidate validation with 400 and no transaction. A null clear reaches the transaction and writes an activity for a changed assignment, without an assignment notification. A same-value patch stops before the transaction and returns the existing record with 200. The 422-versus-302 wrapper behaviour belongs to the API-handler test (`tests/issue-routes.test.mjs:195`), not the request-flow trace.
 
-Exercise 8: a suitable verification note is: Eleven tests passed, with zero failures, using Node VM modules to load the actual API handlers and mock Prisma/framework/identity seams. The production build and lint passed. Positive and rejected requests demonstrate handler contracts, but database rollback and browser behavior require separate checks. Review the remaining limits: This task does not repair POST relation validation or its post-transaction activity/notification timing. It does not prove complete auth policy, database rollback, database concurrency, atomic search or reorder snapshots, Slack delivery, or a durable outbox. The demo actor selection remains unauthenticated. A reviewer should require separate work before describing those as production guarantees.
+Exercise 8: a suitable verification note is: thirteen tests (three helper, ten route/API) passed with zero failures on Node 22.16 using Node VM modules to load the actual handlers with Prisma, framework and identity seams replaced; the archived 2026-09-12 record covers an earlier eleven-test run plus a passing production build and lint. Positive and rejected requests demonstrate handler contracts, but database rollback and browser behavior require separate checks. Remaining limits: POST relation validation and its post-transaction activity/notification timing are not repaired; the suite does not prove auth policy, database rollback, concurrency, reorder consistency, Slack delivery or a durable outbox; the demo actor selection remains unauthenticated.
 
-For final review, inspect actual names rather than prose aliases: `issueId`, `title`, `description`, `status`, `priority`, `assigneeId`, `dueDate`, `storyPoints`, `estimateMin`, `sprintId`, `issueIds`, `columnId`, `toPosition`, and the absence of an expected-version precondition on this PATCH. Verify that an error branch has no misleading success object, that assignment notification is created only for a changed non-self assignee, and that all route examples link to the source files. Use root-handler-tests-02 as the final test evidence label. Earlier runs were intermediate checks, not additional test cases.
+For final review, inspect actual names rather than prose aliases: `issueId`, `title`, `description`, `status`, `priority`, `assigneeId`, `dueDate`, `storyPoints`, `estimateMin`, `sprintId`, `issueIds`, `columnId`, `toPosition`, and the absence of an expected-version precondition on this PATCH. Verify that an error branch has no misleading success object, that assignment notification is created only for a changed non-self assignee, and that all route examples link to the source files.
 
 **Exercise 6.** Review a proposed patch that converts omitted `assigneeId` into null. Explain which user-visible behavior it breaks, which assertion catches it, and why null clearing must remain distinct from omission.
 
-## Complete route test fixture
+## The route test fixture
 
-The following is the complete current `tests/issue-routes.test.mjs`. It contains imports, VM loading, framework stubs, fixture construction and all nine route/API cases. The two helper cases live in the separately linked issue-input.test.mjs file. These methods already exist in the project; modify them when practicing rather than pasting a second copy beside them. The production algorithms are loaded from their source files, while the fake persistence methods return records and capture writes.
+Read [`tests/issue-routes.test.mjs`](../tests/issue-routes.test.mjs) directly; chapter 4 tabulates its ten cases by line. (An earlier revision of this chapter pasted the whole file here; that copy had drifted to nine cases and is removed.) The parts worth understanding before you modify it:
 
-```js
-import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import test from "node:test";
-import vm from "node:vm";
-
-const projectRoot = fileURLToPath(new URL("..", import.meta.url));
-const context = vm.createContext({ console, Request, Response, URL, Date, setTimeout, clearTimeout });
-const moduleCache = new Map();
-const prisma = {};
-const published = [];
-
-const overrides = new Map([
-  ["@prisma/client", { ActivityType: { CREATED: "CREATED", UPDATED: "UPDATED", STATUS_CHANGED: "STATUS_CHANGED", MOVED: "MOVED", SPRINT: "SPRINT" }, NotificationType: { ASSIGNED: "ASSIGNED" } }],
-  ["@/lib/prisma", { prisma }],
-  ["@/lib/search", { parseIssueQuery: (query) => query, buildIssueWhereFromQuery: () => ({}) }],
-  ["@/lib/server/access", {
-    requireUser: async (ctx) => { ctx.state.user = { id: "actor", name: "Ada" }; return null; },
-    requireProjectAccess: () => async (ctx) => {
-      ctx.state.project = { id: "p1", workspaceId: "w1" };
-      ctx.state.membership = { role: "MEMBER" };
-      return null;
-    },
-  }],
-  ["@/lib/server/events", { publish: (channel, payload) => published.push({ channel, payload }) }],
-  ["@/lib/server/includes", { issueInclude: {} }],
-  ["@/lib/server/slack", { sendSlackMessage: () => {} }],
-  ["next/server", {
-    NextResponse: { json(data, { status = 200 } = {}) {
-      return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
-    } },
-  }],
-]);
-
-async function synthetic(identifier, values) {
-  const loadedModule = new vm.SyntheticModule(Object.keys(values), function () {
-    for (const [name, value] of Object.entries(values)) this.setExport(name, value);
-  }, { context, identifier });
-  await loadedModule.link(() => { throw new Error(`Unexpected synthetic import in ${identifier}`); });
-  await loadedModule.evaluate();
-  return loadedModule;
-}
-
-async function loadModule(specifier, parentIdentifier = path.join(projectRoot, "entry.mjs")) {
-  if (overrides.has(specifier)) {
-    const key = `synthetic:${specifier}`;
-    if (!moduleCache.has(key)) moduleCache.set(key, await synthetic(key, overrides.get(specifier)));
-    return moduleCache.get(key);
-  }
-
-  const filename = specifier.startsWith("@/")
-    ? path.join(projectRoot, "src", specifier.slice(2))
-    : path.resolve(path.dirname(parentIdentifier), specifier);
-  const identifier = path.normalize(path.extname(filename) ? filename : `${filename}.js`);
-  if (moduleCache.has(identifier)) return moduleCache.get(identifier);
-  const source = await fs.readFile(identifier, "utf8");
-  const loadedModule = new vm.SourceTextModule(source, { context, identifier, initializeImportMeta(meta) { meta.url = `file://${identifier}`; } });
-  moduleCache.set(identifier, loadedModule);
-  await loadedModule.link((child, parent) => loadModule(child, parent.identifier));
-  await loadedModule.evaluate();
-  return loadedModule;
-}
-
-const issueRoute = await loadModule("./src/app/api/issues/route.js");
-const moveRoute = await loadModule("./src/app/api/issues/move/route.js");
-const planRoute = await loadModule("./src/app/api/sprints/plan/route.js");
-const apiModule = await loadModule("@/lib/server/api");
-
-const baseIssue = () => ({
-  id: "i1", projectId: "p1", workspaceId: "w1", key: "P-1", title: "Old title", description: "Old description",
-  status: "TODO", priority: "MEDIUM", assigneeId: "u1", sprintId: "s1", columnId: "c1", position: 0,
-});
-
-function configurePrisma({ issue = baseIssue(), updateError = null, assignee = { userId: "u2" }, sprint = { id: "s2", projectId: "p1", name: "Sprint 2" }, column = { id: "c2", boardId: "b1", status: "IN_PROGRESS" } } = {}) {
-  const calls = { transaction: 0, issueUpdates: [], activities: [], notifications: [], reads: 0 };
-  const tx = {
-    issue: {
-      update: async ({ data }) => {
-        calls.issueUpdates.push(data);
-        if (updateError) throw updateError;
-        return { ...issue, ...data };
-      },
-      findUnique: async () => issue,
-      findMany: async () => [],
-    },
-    issueActivity: { create: async (args) => { calls.activities.push(args); return args; } },
-    notification: { create: async (args) => { calls.notifications.push(args); return args; } },
-    boardColumn: { findUnique: async () => column },
-    board: { findUnique: async () => ({ id: "b1" }) },
-    sprint: { findUnique: async () => sprint },
-  };
-  Object.assign(prisma, {
-    issue: { findUnique: async () => { calls.reads++; return issue; } },
-    workspaceMember: { findFirst: async () => assignee },
-    sprint: { findUnique: async () => sprint },
-    board: { findUnique: async () => ({ id: "b1" }) },
-    boardColumn: { findUnique: async () => column },
-    $transaction: async (callback) => { calls.transaction++; return callback(tx); },
-  });
-  published.length = 0;
-  return calls;
-}
-
-function request(body, method = "PATCH") {
-  return new Request("http://localhost/api/test", {
-    method,
-    headers: { "content-type": "application/json" },
-    body: typeof body === "string" ? body : JSON.stringify(body),
-  });
-}
-
-async function responseBody(response) {
-  return { status: response.status, body: await response.json() };
-}
-
-test("actual PATCH rejects malformed JSON and nonsensical field shapes before writes", async () => {
-  const calls = configurePrisma();
-  assert.equal((await responseBody(await issueRoute.namespace.PATCH(request("{")))).status, 400);
-  for (const body of [
-    [],
-    null,
-    { issueId: "i1", description: [] },
-    { issueId: "i1", assigneeId: 42 },
-    { issueId: "i1", sprintId: {} },
-    { issueId: "i1", storyPoints: -1 },
-    { issueId: [], title: "New" },
-    { issueId: "i1", estimateMin: 2147483648 },
-  ]) {
-    const result = await responseBody(await issueRoute.namespace.PATCH(request(body)));
-    assert.equal(result.status, 400);
-  }
-  assert.equal(calls.transaction, 0);
-  assert.equal(calls.issueUpdates.length, 0);
-});
-
-test("actual PATCH preserves omission, no-op, null clearing, and transactional activity", async () => {
-  const calls = configurePrisma();
-  let result = await responseBody(await issueRoute.namespace.PATCH(request({ issueId: "i1", title: "Old title" })));
-  assert.equal(result.status, 200);
-  assert.equal(calls.transaction, 0);
-  assert.equal(calls.activities.length, 0);
-
-  const clearCalls = configurePrisma();
-  result = await responseBody(await issueRoute.namespace.PATCH(request({ issueId: "i1", description: null, assigneeId: null, sprintId: null })));
-  assert.equal(result.status, 200);
-  assert.equal(JSON.stringify(clearCalls.issueUpdates[0]), JSON.stringify({ description: null, assigneeId: null, sprintId: null }));
-  assert.equal(clearCalls.activities.length, 3);
-  assert.equal(clearCalls.notifications.length, 0);
-
-  const updateCalls = configurePrisma();
-  result = await responseBody(await issueRoute.namespace.PATCH(request({ issueId: "i1", title: "New title", assigneeId: "u2" })));
-  assert.equal(result.status, 200);
-  assert.equal(updateCalls.transaction, 1);
-  assert.equal(JSON.stringify(updateCalls.issueUpdates[0]), JSON.stringify({ title: "New title", assigneeId: "u2" }));
-  assert.equal(updateCalls.activities.length, 2);
-  assert.equal(updateCalls.notifications.length, 1);
-  assert.equal(published.length, 1);
-});
-
-test("actual PATCH rejects a late invalid relation and sanitizes unexpected persistence errors", async () => {
-  const lateCalls = configurePrisma();
-  let result = await responseBody(await issueRoute.namespace.PATCH(request({ issueId: "i1", title: "New", assigneeId: "" })));
-  assert.equal(result.status, 400);
-  assert.equal(lateCalls.transaction, 0);
-  assert.equal(lateCalls.issueUpdates.length, 0);
-
-  const failureCalls = configurePrisma({ updateError: new Error("SQL connection secret") });
-  result = await responseBody(await issueRoute.namespace.PATCH(request({ issueId: "i1", title: "New" })));
-  assert.equal(result.status, 500);
-  assert.equal(result.body.error, "Request failed");
-  assert.equal(failureCalls.activities.length, 0);
-  assert.equal(published.length, 0);
-});
-
-test("actual move and sprint plan return 404 for missing or foreign records before writes", async () => {
-  const missingMove = configurePrisma({ issue: null });
-  let result = await responseBody(await moveRoute.namespace.POST(request({ issueId: "missing", columnId: "c2", toPosition: 0 }, "POST")));
-  assert.equal(result.status, 404);
-  assert.equal(missingMove.issueUpdates.length, 0);
-
-  const foreignColumn = configurePrisma({ column: { id: "c2", boardId: "foreign", status: "IN_PROGRESS" } });
-  result = await responseBody(await moveRoute.namespace.POST(request({ issueId: "i1", columnId: "c2", toPosition: 0 }, "POST")));
-  assert.equal(result.status, 404);
-  assert.equal(foreignColumn.issueUpdates.length, 0);
-
-  const mixedPlan = configurePrisma();
-  const txIssue = { findMany: async () => [{ id: "i1", projectId: "p1", sprintId: null }] };
-  prisma.$transaction = async (callback) => { mixedPlan.transaction++; return callback({ issue: txIssue, issueActivity: { create: async () => mixedPlan.activities.push({}) } }); };
-  result = await responseBody(await planRoute.namespace.POST(request({ issueIds: ["i1", "foreign"], sprintId: "s2" }, "POST")));
-  assert.equal(result.status, 404);
-  assert.equal(mixedPlan.activities.length, 0);
-});
-
-test("actual API handler trusts only client error statuses and sanitizes unknown statuses", async () => {
-  const handler = apiModule.namespace.createApiHandler(async ({ body }) => {
-    if (body.kind === "client") throw Object.assign(new Error("useful client detail"), { status: 422 });
-    throw Object.assign(new Error("database secret"), { status: 302 });
-  });
-  let result = await responseBody(await handler(request({ kind: "client" })));
-  assert.equal(result.status, 422);
-  assert.equal(result.body.error, "useful client detail");
-  result = await responseBody(await handler(request({ kind: "unexpected" })));
-  assert.equal(result.status, 500);
-  assert.equal(result.body.error, "Request failed");
-});
-
-test("actual PATCH rejects missing and foreign relations and preserves an unchanged date", async () => {
-  for (const options of [
-    { issue: null },
-    { issue: { ...baseIssue(), projectId: "foreign" } },
-    { assignee: null },
-    { sprint: { id: "s2", projectId: "foreign" } },
-  ]) {
-    const calls = configurePrisma(options);
-    const body = options.assignee === null ? { assigneeId: "u2" }
-      : options.sprint ? { sprintId: "s2" } : { title: "Changed" };
-    const result = await responseBody(await issueRoute.namespace.PATCH(request({ issueId: "i1", ...body })));
-    assert.equal(result.status, options.issue !== undefined ? 404 : 400);
-    assert.equal(calls.issueUpdates.length, 0);
-    assert.equal(calls.activities.length, 0);
-    assert.equal(calls.notifications.length, 0);
-    assert.equal(published.length, 0);
-  }
-  const calls = configurePrisma({ issue: { ...baseIssue(), dueDate: new Date("2030-01-01T00:00:00Z") } });
-  const result = await responseBody(await issueRoute.namespace.PATCH(request({ issueId: "i1", dueDate: "2030-01-01T01:00:00+01:00" })));
-  assert.equal(result.status, 200);
-  assert.equal(calls.transaction, 0);
-  assert.equal(published.length, 0);
-});
-
-test("actual move clamps a large insertion and writes the target ordering", async () => {
-  configurePrisma();
-  const moved = baseIssue();
-  const siblings = [
-    { ...baseIssue(), id: "i2", position: 0, columnId: "c2" },
-    { ...baseIssue(), id: "i3", position: 1, columnId: "c2" },
-  ];
-  const updates = [];
-  const activities = [];
-  prisma.issueActivity = { create: async (args) => { activities.push(args); return args; } };
-  prisma.$transaction = async (callback) => callback({
-    issue: {
-      findUnique: async () => moved,
-      findMany: async (args) => {
-        assert.equal(args.where.projectId, "p1");
-        assert.equal(args.where.columnId, "c2");
-        assert.equal(args.where.id.not, "i1");
-        return siblings;
-      },
-      update: async ({ where, data }) => {
-        updates.push({ id: where.id, ...data });
-        if (where.id === moved.id) Object.assign(moved, data);
-        return { ...data, id: where.id };
-      },
-    },
-    board: { findUnique: async () => ({ id: "b1" }) },
-    boardColumn: { findUnique: async () => ({ id: "c2", boardId: "b1", status: "IN_PROGRESS" }) },
-  });
-  const result = await responseBody(await moveRoute.namespace.POST(request({ issueId: "i1", columnId: "c2", toPosition: 999 }, "POST")));
-  assert.equal(result.status, 200);
-  assert.deepEqual(updates.map((entry) => [entry.id, entry.position, entry.columnId, entry.status]), [
-    ["i2", 0, "c2", "IN_PROGRESS"], ["i3", 1, "c2", "IN_PROGRESS"], ["i1", 2, "c2", "IN_PROGRESS"],
-  ]);
-  assert.equal(result.body.issue.position, 2);
-  assert.equal(activities.length, 1);
-  assert.equal(published.length, 1);
-});
-
-test("actual sprint planning updates changed rows only and audits through the transaction", async () => {
-  configurePrisma();
-  const updates = [];
-  const activities = [];
-  prisma.$transaction = async (callback) => callback({
-    issue: {
-      findMany: async () => [
-        { id: "i1", projectId: "p1", sprintId: null },
-        { id: "i2", projectId: "p1", sprintId: "s2" },
-      ],
-      update: async ({ where, data }) => { updates.push({ id: where.id, ...data }); },
-    },
-    issueActivity: { create: async (args) => { activities.push(args); return args; } },
-  });
-  const result = await responseBody(await planRoute.namespace.POST(request({ issueIds: ["i1", "i2"], sprintId: "s2" }, "POST")));
-  assert.equal(result.status, 200);
-  assert.equal(result.body.changed, 1);
-  assert.deepEqual(updates, [{ id: "i1", sprintId: "s2" }]);
-  assert.equal(activities.length, 1);
-  assert.equal(activities[0].data.issueId, "i1");
-  assert.equal(activities[0].data.oldValue, "none");
-  assert.equal(activities[0].data.newValue, "s2");
-  assert.equal(published.length, 1);
-});
-
-test("actual sprint planning rejects a same-sized foreign population before mutation", async () => {
-  configurePrisma();
-  let writes = 0;
-  prisma.$transaction = async (callback) => callback({
-    issue: {
-      findMany: async () => [
-        { id: "i1", projectId: "p1", sprintId: null },
-        { id: "i2", projectId: "foreign", sprintId: null },
-      ],
-      update: async () => { writes++; },
-    },
-    issueActivity: { create: async () => { writes++; } },
-  });
-  const result = await responseBody(await planRoute.namespace.POST(request({ issueIds: ["i1", "i2"], sprintId: "s2" }, "POST")));
-  assert.equal(result.status, 404);
-  assert.equal(writes, 0);
-  assert.equal(published.length, 0);
-});
-```
+- `overrides` (lines 14-34) replaces `@prisma/client`, `@/lib/prisma`, access, events, includes, search, Slack and `next/server`. Everything else, including `src/lib/server/api.js` and `issue-input.js`, is the real module.
+- `configurePrisma` (lines 75-103) builds a root client and a separate `tx` client. Because they are different objects, a write that escapes the transaction lands on the root mock, which usually lacks the method and throws. That is why several mutations in 5E/5F show up as a 500 rather than as a wrong count.
+- The root mock deliberately has no `issue.update`, `issueActivity` or `notification`. Tests that need them (lines 232 and 270) overwrite `prisma.$transaction` with a bespoke `tx`.
 
 ## Worked answers to chapter 5
 
-These four paragraphs used to sit inline in `05-PRACTICE.md`, directly under their own prompts, where they answered the exercise before the reader had a chance to. They are the same answers, moved.
+### 5A - helper contract
 
-### Exercise 5A - PATCH shape and scope
+Both tests pass against current code. The first kills the `issue-input.js:4` mutant because `parseOptionalDate(0)` must throw at line 5 (`typeof value !== "string"`); with `!value` it returns `null` first. The second documents that `parseOptionalSafeInt` delegates to `Number()`, so `"1e3"`, `"0x10"`, `"0b11"` and `" 5 "` are valid story points. Whether that is acceptable is a product decision; if not, add `/^\d+$/` for strings at line 13 and flip those asserts to `assert.throws`.
 
-The solution is to validate the type and meaning while building `updates`. A nullable relation allows only null or a trimmed nonempty string; an empty string is invalid. A description allows a string or null. The parser turns integer strings into numbers and rejects negative values. Compare normalized old and new values before adding activity data. Keep `hasOwnProperty` checks so omission is distinct from explicit null. Relation lookups happen only for non-null IDs and must confirm workspace or project scope before the transaction.
+### 5B - late bad shapes
 
-Check your answer against `actual PATCH rejects malformed JSON and nonsensical field shapes before writes` in `tests/issue-routes.test.mjs`: it walks eight bad bodies and finishes with `assert.equal(calls.transaction, 0)`. That last line is the exercise. A 400 that still opened a transaction would pass a status-only assertion and be wrong.
+All four bodies fail inside the field loop (`route.js:186-208` or the helpers) before any relation lookup, so `calls.transaction` stays 0. The point of the exercise is the mutation: without line 200, `"SHIPPED"` reaches the board lookup at line 242 and the harness's board has no `columns`, giving a 500. Against a real database it would reach `tx.issue.update` and fail on the enum. Either way the client gets the wrong status, and before your test nothing noticed.
 
-### Exercise 5B - transactional side effects
+### 5C - self-assignment
 
-The solution keeps `activityData` as inert objects until `$transaction`. It calls `createIssueActivity({ ...activity, client: tx })`, so activity is part of the transaction. Assignment notification is also `tx.notification.create`. The post-transaction `publish` is a cache or UI signal, not a durable delivery record. Do not call Slack in this exercise.
+`updates.assigneeId === "actor"` equals `ctx.state.user.id`, so line 252 skips the notification while the activity loop at line 251 still records the change. One activity, one transaction, zero notifications.
 
-The assertion that makes this real is `assert.equal(published.length, 0)` in the failure branch of `actual PATCH rejects a late invalid relation and sanitizes unexpected persistence errors`. Publishing before the transaction resolves is the classic version of this bug: subscribers hear about a change that the database then rolls back, and nothing in the happy-path test would notice.
+### 5D - POST repair
 
-### Exercise 5C - move and sprint batch
+A minimal guard after line 55: `if (!ISSUE_PRIORITIES.has(priority) || !ISSUE_STATUSES.has(status)) return fail("Invalid priority or status", 400);` turns the red case green and keeps all thirteen shipped cases passing (verified). A complete repair validates the raw types first (so `priority: 5` is a 400, not a `TypeError` 500), scopes `assigneeId`, `sprintId` and `labelIds` the way PATCH does, and moves the activity and notification writes (lines 111-129) inside the transaction.
 
-The solution maps expected not-found cases to `ClientError` status 404 inside the transaction. Prisma would roll back a real transaction when that error is thrown, while the harness proves only that no mocked writes were called. The planner validates the complete ID set before its update loop. The reorder algorithm is designed for this small implementation; a production query needs an explicit consistency strategy.
+### 5E and 5F
 
-Since the repair, the route no longer repeats the position rule at its top: `boundedInsertAt` is the only place it lives (see chapter 3). The regression test `actual move rejects an invalid toPosition at the single position boundary and writes nothing` sends `-1`, `1.5`, `"  "`, `true` and `[]` and asserts a 400 whose body is exactly `{"error":"Invalid position"}`, with `issueUpdates.length === 0` and `published.length === 0` each time, then sends no `toPosition` at all and expects a 200 inserting at position 0.
+The tables in chapter 5 are the answers; each row was run. The lesson of 5E is that a snapshot can fail for a reason unrelated to the behaviour you meant to observe: restoring the old `api.js` breaks module linking, not the status rule, so it tells you nothing about case 195. The lesson of 5F is the two rows marked "nothing fails" or covered only by your new tests: a green suite is evidence about the cases it contains and silent about the rest.
 
-### Exercise 5D - safe API errors
+## Senior review: verified findings outside the repair
 
-Exercise 5D never had an inline answer to move: its prompt already states the expected outcomes, which is the right shape for a prompt. The rule lives in one line of `src/lib/server/api.js:58`: `Number.isInteger(error?.status) && error.status >= 400 && error.status <= 499 ? error.status : 500`. A 302 is an integer and a valid HTTP status, which is exactly why the check is a *range* and not a truthiness test - an error object that carries a redirect status is far more likely to be an internal library's than a deliberate client answer.
+Each item was read in the cited source on 2026-10-06. Severity is for a deployed multi-user version of this app; as a local demo, most are documented limits.
+
+1. **Identity is caller-supplied (high).** `requireUser` (`src/lib/server/access.js:22-31`) takes the user id from the `x-user-id` header, then `body.userId`, then `query.userId`, and otherwise falls back to the oldest user. Any client can act as any user, so every role check downstream is advisory. Line 28 also runs the fallback query on every request, even when an id was supplied. Fix: resolve identity from a verified session before the middleware chain and ignore body/query ids.
+2. **The handler VIEWER checks are unreachable (low, misleading).** PATCH (`issues/route.js:148`), POST (`:44`), move (`move/route.js:13`) and plan (`sprints/plan/route.js:12`) all re-check `role === "VIEWER"`, but each passes `["OWNER", "ADMIN", "MEMBER"]` to `requireProjectAccess` (`issues/route.js:272`, `:143`; `move/route.js:91`; `plan/route.js:65`), which already returns `403 "Insufficient project role"`. The test harness hides this because its access override always sets `role: "MEMBER"`. Pick one place for the rule.
+3. **POST bypasses everything the PATCH repair added (medium).** `issues/route.js:53-55` accepts any `priority`/`status` string and any `assigneeId`; line 77 takes any `sprintId`; line 88 turns any truthy `dueDate` into `new Date(...)` without an `Invalid Date` check; lines 98-105 insert caller-supplied `labelIds` without checking they belong to the project; and lines 111-129 write activity and notification after the transaction through the root client. Line 92 defaults `position` to `Date.now()` (about 1.76e12), far beyond the 2,147,483,647 cap the repaired helpers enforce for `Int` fields; confirm against a real database before relying on a POST without `position`.
+4. **PATCH scope checks run outside the transaction (low).** The assignee and sprint lookups (`issues/route.js:232-239`) and the status-to-column lookup (`:241-245`) use the root `prisma`, then the write happens in `$transaction` at line 249. A membership removed between the two is not noticed. Moving those reads onto `tx` narrows the window; only a constraint or re-check in the write closes it.
+5. **A PATCH status change leaves the board order stale (medium, user-visible).** Lines 241-245 set `columnId` but not `position`, so the issue keeps its old position number in the new column, and when no column matches the status `columnId` becomes `null` and the issue drops off the board. The move route renormalizes positions (`move/route.js:54-63`); PATCH does not.
+6. **Move audit is outside the transaction and loses the old value (low).** `move/route.js:74-82` writes the MOVED activity after the transaction through the root client and hard-codes `oldValue: null`, so the history cannot say where the card came from.
+7. **Two encodings for "no sprint" in one audit table (low).** Sprint planning writes `"none"` (`sprints/plan/route.js:141-142`); PATCH writes `null` for the same field (`issues/route.js:222-223`). Any report over `IssueActivity` must handle both.
+8. **No expected-version check on PATCH (medium under concurrency).** The `where` at line 250 matches on `id` only, so two editors both succeed and the later one silently wins, with old values in its activity rows taken from a stale read at line 157.

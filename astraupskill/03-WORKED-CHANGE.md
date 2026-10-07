@@ -53,13 +53,16 @@ for (const [index, entry] of nextOrder.entries()) {
 
 `Promise.all` over an interactive transaction client is a habit worth unlearning. An interactive transaction holds **one** database connection for its whole life, so the statements cannot actually run in parallel - they queue on that connection, and the only thing `Promise.all` adds is that every statement is *submitted* before any result is inspected. Three consequences follow. Ordering becomes whatever the driver's queue decides rather than what you wrote, which matters the moment the rows have a uniqueness constraint (positions here do not, today). A failure in the middle rejects `Promise.all` immediately while the remaining updates are still in flight against a transaction that is being rolled back, producing unhandled rejections and confusing errors in the log. And you lose the ability to stop early: a sequential loop that hits a `ClientError` on the second row never sends the third.
 
-The same route also stopped doing this:
+The column check changed too. The pre-repair file ([`snapshots/src__app__api__issues__move__route.js.txt`](snapshots/src__app__api__issues__move__route.js.txt)) only asked whether the column existed:
 
 ```js
-if (!targetColumn || targetColumn.boardId !== (await tx.board.findUnique({ where: { projectId: ctx.state.project.id } }))?.id)
+const targetColumn = await tx.boardColumn.findUnique({ where: { id: columnId } });
+if (!targetColumn) {
+  throw new Error("Column not found");
+}
 ```
 
-An `await` inside a comparison is a read with no name, evaluated conditionally depending on how the `||` short-circuits, and impossible to log or reuse. It is now a named `const board = await tx.board.findUnique(...)` on its own line with an explicit `!board` check. Same behaviour, and now you can put a breakpoint on it.
+Two defects in four lines: any column id from *any* project's board was accepted, so a member of project A could move an A issue onto project B's board; and a plain `Error` has no `status`, so the wrapper turned an expected not-found into a sanitized 500. The repaired route (`src/app/api/issues/move/route.js:30-34`) loads the project's board as a named `const board` and requires `targetColumn.boardId === board.id`, throwing `ClientError("Column not found", 404)`.
 
 The event follows a returned transaction. Unexpected persistence text is sanitized by [`src/lib/server/api.js`](../src/lib/server/api.js); only 400 through 499 error statuses are trusted as client responses. The move and planner routes use `ClientError` for missing or foreign records so those expected failures become 404.
 
